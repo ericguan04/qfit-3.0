@@ -1500,7 +1500,14 @@ class QFitRotamericResidue(_BaseQFit):
                 self._convert()
                 self._solve_miqp(
                     threshold=self.options.threshold,
-                    cardinality=self.options.cardinality,
+                    # Partial side chain: _convert() masks the residual to
+                    # the active atoms, but k counts every atom of the
+                    # residue (LYS at chi1: k uses 9, only 6 are active), so
+                    # BIC prunes to one conformer and can discard the
+                    # best-fitting rotamer. Selection happens at the terminal
+                    # MIQP in run(). Restores PR #372.
+                    cardinality=None,
+                    do_BIC_selection=False,
                 )
                 self._update_conformers()
                 self._save_intermediate(f"sample_sidechain_iter_{iteration}_miqp")

@@ -4,6 +4,7 @@ Test protein rotamer sampling qfit.qfit.QFitRotamericResidue
 
 import time
 import os
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -67,17 +68,21 @@ class TestQfitResidueSampling(QfitProteinSyntheticDataRunner):
         xmap = load_and_scale_map(options, structure)
         return structure, xmap
 
-    def _run_sample(self, residue, structure, xmap, options):
+    def _run_sample(self, residue, structure, xmap, options, full_run=False):
         with self._run_in_tmpdir():
             runner = QFitRotamericResidue(residue, structure, xmap, options)
             os.makedirs(runner.directory_name, exist_ok=True)
-            runner._sample_sidechain()  # pylint: disable=protected-access
+            if full_run:
+                runner.run()
+            else:
+                runner._sample_sidechain()  # pylint: disable=protected-access
             return runner
 
-    def _run_sample_sidechain_3mer(self, pdb_file, mtz_file, options):
+    def _run_sample_sidechain_3mer(self, pdb_file, mtz_file, options,
+                                   full_run=False):
         structure, xmap = self._load_qfit_inputs(pdb_file, options)
         residue = list(structure.residues)[1]
-        return self._run_sample(residue, structure, xmap, options)
+        return self._run_sample(residue, structure, xmap, options, full_run)
 
     def _run_setup_and_sample_sidechain_3mer(self, peptide_name, high_resolution):
         pdb_multi, pdb_single = self._get_start_models(peptide_name)
@@ -164,6 +169,47 @@ class TestQfitResidueSampling(QfitProteinSyntheticDataRunner):
                     rotamers.add(self._get_rotamer(residue, chi_radius=12))
                 assert rotamers == {(-177,), (-65,)}
 
+    @pytest.mark.fast
+    def test_sample_sidechain_intermediate_miqp_without_bic(self):
+        """
+        The MIQP run after each chi-sampling step must not apply BIC
+        selection and must not cap the number of conformers.
+
+        That MIQP sees only the part of the side chain built so far
+        (_convert masks the target to structure.active), but the BIC
+        complexity term k is charged for every atom of the residue
+        (self._coor_set[0].shape[0]). Instrumenting this test on LYS
+        showed natoms=9 at every call while the active count rose
+        6 -> 7 -> 8 -> 9, so at chi1 k is charged for 9 atoms against a
+        residual covering 6. The penalty dominates there and prunes to a
+        single conformer, discarding rotamers before later chi angles are
+        sampled. Selection belongs in the terminal MIQP in run(), where
+        the residue is complete.
+
+        cardinality must be None rather than options.cardinality (5):
+        solvers.solve_miqp turns any non-None value into a hard
+        sum(z) <= cardinality constraint, which prunes partial side
+        chains at every step for exactly the same reason.
+        """
+        pdb_multi, pdb_single = self._get_start_models("AKA")
+        fmodel_mtz = self._create_fmodel(pdb_multi, high_resolution=1.1)
+        options = self._get_qfit_options(fmodel_mtz)
+        structure, xmap = self._load_qfit_inputs(pdb_single, options)
+        residue = list(structure.residues)[1]
+        calls = []
+        solve_miqp = QFitRotamericResidue._solve_miqp
+
+        def record(runner, *args, **kwargs):
+            calls.append(kwargs)
+            return solve_miqp(runner, *args, **kwargs)
+
+        with mock.patch.object(QFitRotamericResidue, "_solve_miqp", record):
+            self._run_sample(residue, structure, xmap, options)
+        assert len(calls) >= 2
+        for kwargs in calls:
+            assert kwargs.get("do_BIC_selection") is False
+            assert kwargs.get("cardinality") is None
+
     def _run_sampling_rebuilt_3mer(self,
                                    resname,
                                    d_min=1.5,
@@ -172,8 +218,10 @@ class TestQfitResidueSampling(QfitProteinSyntheticDataRunner):
         pdb_multi, pdb_single = self._create_mock_multi_conf_3mer(resname)
         fmodel_mtz = self._create_fmodel(pdb_multi, high_resolution=d_min)
         options = self._get_qfit_options(fmodel_mtz)
+        # Validate the final selection: the MIQP after each sampling step
+        # keeps extra candidates, and BIC selection happens in run().
         result = self._run_sample_sidechain_3mer(pdb_single, fmodel_mtz,
-                                                 options)
+                                                 options, full_run=True)
         multi_conf = Structure.fromfile(pdb_multi)
         self._validate_conformers(multi_conf, result,
                                   rmsd_max_same_conf=rmsd_max_same_conf,
